@@ -317,10 +317,11 @@ export function Store() {
 
             return (
               <div
-                key={skill.name}
+                key={skill.path}
                 id={`skill-card-${skill.name}`}
                 className="skill-card hover-pointer"
-                onClick={() => navigate(`/store/${skill.owner}/${skill.repo}/${skill.name}`)}
+                title={skill.path}
+                onClick={() => navigate(`/store/${skill.owner}/${skill.repo}/${skill.name}?path=${encodeURIComponent(skill.path)}`)}
               >
                 <div className="skill-card-header">
                   <div className="flex items-center gap-3">

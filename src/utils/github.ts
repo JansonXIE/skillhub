@@ -53,8 +53,60 @@ export async function detectRepoStructure(owner: string, repo: string): Promise<
   }
 }
 
+const EXCLUDE_DIR_NAMES = new Set(['.github', '.git', '.vscode', 'template', 'spec', 'node_modules', 'dist', '.claude-plugin']);
+
+function isExcludedSegment(segment: string): boolean {
+  return segment.startsWith('.') || EXCLUDE_DIR_NAMES.has(segment);
+}
+
+/**
+ * Given all file paths of a repo tree, return the directories that contain a SKILL.md
+ * (under `basePath` if given), sorted. Hidden/excluded directories are skipped and a
+ * skill nested inside another skill directory is not reported separately.
+ */
+export function findSkillDirs(filePaths: string[], basePath: string): string[] {
+  const prefix = basePath ? `${basePath}/` : '';
+  const dirs = Array.from(new Set(
+    filePaths
+      .filter(p => p.startsWith(prefix) && p.endsWith('/SKILL.md'))
+      .map(p => p.slice(0, -'/SKILL.md'.length))
+      .filter(dir => dir.length > prefix.length)
+      .filter(dir => dir.slice(prefix.length).split('/').every(seg => !isExcludedSegment(seg)))
+  )).sort();
+
+  // After sorting, an ancestor always precedes its descendants.
+  const result: string[] = [];
+  for (const dir of dirs) {
+    if (!result.some(parent => dir.startsWith(`${parent}/`))) {
+      result.push(dir);
+    }
+  }
+  return result;
+}
+
+/**
+ * Recursively discover skill directories (directories containing SKILL.md) using the
+ * Git Trees API. Returns null if the tree cannot be fetched.
+ */
+async function fetchNestedSkillDirs(owner: string, repo: string, skillsPath: string): Promise<string[] | null> {
+  try {
+    const res = await fetch(`${GITHUB_API}/repos/${owner}/${repo}/git/trees/HEAD?recursive=1`, {
+      headers: { 'Accept': 'application/vnd.github.v3+json' },
+    });
+    if (!res.ok) return null;
+    const data: { tree?: { path: string; type: string }[] } = await res.json();
+    const filePaths = (data.tree || []).filter(e => e.type === 'blob').map(e => e.path);
+    return findSkillDirs(filePaths, skillsPath);
+  } catch (error) {
+    console.error('Failed to fetch repo tree:', error);
+    return null;
+  }
+}
+
 /**
  * Fetch all skill directories from a given path in the repo.
+ * Directories containing a SKILL.md are discovered recursively (any depth). If the repo
+ * has no SKILL.md at all, falls back to treating every first-level directory as a skill.
  * Filters out hidden dirs (starting with .), template, spec, etc.
  */
 export async function fetchSkillsFromRepo(
@@ -70,18 +122,30 @@ export async function fetchSkillsFromRepo(
     } catch { /* continue */ }
   }
 
+  const nestedDirs = await fetchNestedSkillDirs(owner, repo, skillsPath);
+  if (nestedDirs && nestedDirs.length > 0) {
+    const skills: StoreSkill[] = nestedDirs.map(dir => ({
+      name: dir.split('/').pop() || dir,
+      path: dir,
+      owner,
+      repo,
+      htmlUrl: `https://github.com/${owner}/${repo}/tree/HEAD/${dir}`,
+    }));
+    sessionStorage.setItem(cacheKey, JSON.stringify(skills));
+    return skills;
+  }
+
   const apiPath = skillsPath ? `contents/${skillsPath}` : 'contents/';
   const res = await fetch(`${GITHUB_API}/repos/${owner}/${repo}/${apiPath}`, {
     headers: { 'Accept': 'application/vnd.github.v3+json' },
   });
   if (!res.ok) throw new Error(`Failed to fetch skills: HTTP ${res.status}`);
-  
+
   const items: GitHubContentItem[] = await res.json();
-  
+
   // Filter: only directories, exclude hidden dirs and common non-skill dirs
-  const excludeNames = new Set(['.github', '.git', '.vscode', 'template', 'spec', 'node_modules', 'dist', '.claude-plugin']);
   const skills: StoreSkill[] = items
-    .filter(item => item.type === 'dir' && !item.name.startsWith('.') && !excludeNames.has(item.name))
+    .filter(item => item.type === 'dir' && !isExcludedSegment(item.name))
     .map(item => ({
       name: item.name,
       path: item.path,

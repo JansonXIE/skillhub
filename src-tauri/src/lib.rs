@@ -344,6 +344,36 @@ fn get_cache_dir() -> Result<std::path::PathBuf, String> {
     }
 }
 
+/// Given all file paths of a repo tree (relative, '/'-separated), return the directories
+/// that contain a SKILL.md, sorted. Directories with a hidden or excluded segment are
+/// skipped, and a skill nested inside another skill directory is not reported separately.
+/// A SKILL.md at the tree root is ignored (the root itself is not a selectable skill).
+fn find_skill_dirs(file_paths: &[&str], exclude_names: &HashSet<&str>) -> Vec<String> {
+    let mut dirs: Vec<String> = file_paths
+        .iter()
+        .filter_map(|p| p.strip_suffix("/SKILL.md"))
+        .filter(|dir| {
+            dir.split('/')
+                .all(|seg| !seg.starts_with('.') && !exclude_names.contains(seg))
+        })
+        .map(|dir| dir.to_string())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+
+    // After sorting, an ancestor always precedes its descendants.
+    let mut result: Vec<String> = Vec::new();
+    for dir in dirs {
+        let nested = result
+            .iter()
+            .any(|parent| dir.starts_with(parent.as_str()) && dir[parent.len()..].starts_with('/'));
+        if !nested {
+            result.push(dir);
+        }
+    }
+    result
+}
+
 #[tauri::command]
 async fn fetch_store_skills(
     repo_url: String,
@@ -387,6 +417,30 @@ async fn fetch_store_skills(
     };
     let skills_path_str = if has_skills_dir { "skills".to_string() } else { "".to_string() };
 
+    // Recursively walk the tree (tree objects only, no blobs needed) and treat every
+    // directory that contains a SKILL.md as a skill, so skills nested in multi-level
+    // directories (e.g. common/foo, modules/bar/baz) are discovered.
+    let ls_recursive = run_git_cmd(&["ls-tree", "-r", "-z", "--name-only", &tree_path], Some(&cache_dir))
+        .unwrap_or_default();
+    let file_paths: Vec<&str> = ls_recursive.split('\0').filter(|p| !p.is_empty()).collect();
+    for rel_dir in find_skill_dirs(&file_paths, &exclude_names) {
+        let name = rel_dir.rsplit('/').next().unwrap_or(&rel_dir).to_string();
+        let rel_path = if skills_path_str.is_empty() {
+            rel_dir.clone()
+        } else {
+            format!("{}/{}", skills_path_str, rel_dir)
+        };
+        skills.push(StoreSkillResult {
+            name,
+            path: rel_path,
+            skills_path: skills_path_str.clone(),
+        });
+    }
+    if !skills.is_empty() {
+        return serde_json::to_string(&skills).map_err(|e| format!("Failed to serialize: {}", e));
+    }
+
+    // Fallback for repos without any SKILL.md: every first-level directory is a skill.
     let ls_output = run_git_cmd(&["ls-tree", &tree_path], Some(&cache_dir)).unwrap_or_default();
 
     for line in ls_output.lines() {
@@ -924,4 +978,42 @@ pub fn run() {
     })
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_skill_dirs_handles_nested_layouts() {
+        let exclude = HashSet::from([".github", "template", "node_modules"]);
+        let files = [
+            "README.md",
+            "SKILL.md",
+            "top-skill/SKILL.md",
+            "top-skill/sub/SKILL.md",
+            "common/README.md",
+            "common/aod/SKILL.md",
+            "common/aod/scripts/run.sh",
+            "modules/VI_ISP/Chip/CV190x/Asic/isp-bringup/SKILL.md",
+            "modules/WiFi/wifi-bringup/SKILL.md",
+            "template/SKILL.md",
+            ".github/x/SKILL.md",
+            "a-b/SKILL.md",
+            "a/SKILL.md",
+            "a/b/SKILL.md",
+            "no-skill-dir/README.md",
+        ];
+        assert_eq!(
+            find_skill_dirs(&files, &exclude),
+            vec![
+                "a",
+                "a-b",
+                "common/aod",
+                "modules/VI_ISP/Chip/CV190x/Asic/isp-bringup",
+                "modules/WiFi/wifi-bringup",
+                "top-skill",
+            ]
+        );
+    }
 }

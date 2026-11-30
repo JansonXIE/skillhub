@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft, Download, Loader2, Package, LayoutGrid
 } from 'lucide-react';
@@ -18,6 +18,7 @@ export function StoreSkillDetail() {
     skillName: string;
   }>();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
 
   const [content, setContent] = useState('');
   const [loading, setLoading] = useState(true);
@@ -36,10 +37,14 @@ export function StoreSkillDetail() {
     }
   }, [owner, repo]);
 
+  // Full path inside the repo (skills may live in nested directories); fall back to
+  // skillsPath/skillName for links that don't carry the path.
+  const pathParam = searchParams.get('path');
   const skillPath = useMemo(() => {
+    if (pathParam) return pathParam;
     if (!storeRepo || !skillName) return skillName || '';
     return storeRepo.skillsPath ? `${storeRepo.skillsPath}/${skillName}` : skillName;
-  }, [storeRepo, skillName]);
+  }, [pathParam, storeRepo, skillName]);
 
   const filteredContent = useMemo(() => {
     const trimmed = content.trim();
